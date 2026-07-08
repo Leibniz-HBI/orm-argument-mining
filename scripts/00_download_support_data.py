@@ -1,166 +1,121 @@
-"""Download and prepare support data for the ABAM notebook workflow.
+#!/usr/bin/env python3
+"""Download the public support datasets used for transfer learning (Step 2).
 
-The notebooks can be run with the included tweet sample alone. This script adds
-support resources that are useful for candidate sampling, annotation design, and
-model adaptation when network access and dataset licenses allow it.
+Support datasets
+----------------
+* **X-Stance** (Vamvas & Sennrich, 2020): ~67k multilingual (de/fr/it)
+  comments on >150 political issues from the Swiss voting-advice platform
+  Smartvote. Used to pre-train the stance-detection candidate model.
+  License: CC BY-NC 4.0.
+* **Argument Aspect Corpus, AAC** (Ruckdeschel & Wiedemann, 2022): ~5k
+  argumentative sentences from four topics (incl. nuclear energy) with
+  aspect span annotations in CoNLL format. Used to pre-train the aspect
+  sequence tagger. License: CC BY 4.0.
+* **UKP Sentential Argument Mining corpus** (Stab et al., 2018): ~25k
+  argumentative sentences on eight controversial topics. Its license
+  requires an individual request to TU Darmstadt, so this script cannot
+  download it; instructions are printed instead. The workflow runs
+  without it (X-Stance alone is a sufficient stance support set).
+
+Usage
+-----
+    python scripts/00_download_support_data.py [--force]
+
+Files are stored under ``data/support/`` and downloads are skipped when
+the target already exists (idempotent), unless ``--force`` is given.
 """
 
 from __future__ import annotations
 
-import csv
-import json
+import argparse
+import io
 import sys
-import urllib.error
-import urllib.request
+import time
+import zipfile
 from pathlib import Path
-
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = ROOT / "data"
-SUPPORT_DIR = DATA_DIR / "support"
+SUPPORT = ROOT / "data" / "support"
+SUPPORT.mkdir(parents=True, exist_ok=True)
 
-
-DOWNLOADS = [
-    {
-        "name": "xstance",
-        "url": "https://zenodo.org/records/3831317/files/ZurichNLP/xstance-v1.0.0.zip?download=1",
-        "filename": "xstance-v1.0.0.zip",
-        "description": "Multilingual stance detection support corpus.",
-        "citation": "Vamvas & Sennrich (2020), DOI: 10.5281/zenodo.3831317",
-    },
-    {
-        "name": "aac_ne_conll",
-        "url": "https://zenodo.org/records/7525183/files/ne_conll_gold_chunk.txt?download=1",
-        "filename": "aac_ne_conll_gold_chunk.txt",
-        "description": "Token-level Argument Aspect Corpus support data for nuclear energy.",
-        "citation": "Ruckdeschel & Wiedemann (2022), DOI: 10.5281/zenodo.7525183",
-    },
-    {
-        "name": "aac_ne_guidelines",
-        "url": "https://zenodo.org/records/7525183/files/AAC_NE_Guidelines.md?download=1",
-        "filename": "aac_ne_guidelines.md",
-        "description": "Annotation guidelines for the nuclear-energy subset of the Argument Aspect Corpus.",
-        "citation": "Ruckdeschel & Wiedemann (2022), DOI: 10.5281/zenodo.7525183",
-    },
+XSTANCE_URLS = [
+    # Candidate mirrors; the first reachable one is used.
+    "https://github.com/ZurichNLP/xstance/raw/master/data/xstance-data-v1.0.zip",
+    "https://raw.githubusercontent.com/ZurichNLP/xstance/master/data/xstance-data-v1.0.zip",
+]
+AAC_ZIP_URLS = [
+    "https://github.com/Leibniz-HBI/argument-aspect-corpus-v1/archive/refs/heads/main.zip",
 ]
 
-
-MANUAL_RESOURCES = [
-    {
-        "name": "ukp_sentential_argument_mining",
-        "access_url": "https://tudatalib.ulb.tu-darmstadt.de/handle/tudatalib/2345",
-        "description": "Cross-topic sentential argument mining corpus. The repository may require a request-copy flow for the archive.",
-        "citation": "Stab et al. (2018), DOI: 10.18653/v1/D18-1402",
-    },
-    {
-        "name": "argument_aspect_corpus",
-        "access_url": "https://aclanthology.org/2022.argmining-1.12/",
-        "description": "Full Argument Aspect Corpus landing page with all topic-specific files and guidelines.",
-        "citation": "Ruckdeschel & Wiedemann (2022), DOI: 10.5281/zenodo.7525183",
-    },
-]
+UKP_SAM_NOTE = """
+UKP Sentential Argument Mining corpus (Stab et al., 2018)
+---------------------------------------------------------
+The UKP SAM corpus is distributed under a license that requires an
+individual data request. Request it from the UKP Lab, TU Darmstadt:
+  https://tudatalib.ulb.tu-darmstadt.de/handle/tudatalib/2345
+After approval, place the extracted files under:
+  data/support/ukp-sam/
+The notebooks detect its presence automatically; if absent, X-Stance is
+used as the sole stance support dataset.
+"""
 
 
-VALUE_CATEGORIES = [
-    ("ZEITLICHE_DIMENSION", "Timing, phase-out, duration, future orientation"),
-    ("ZUVERLAESSIGKEIT", "Reliability of supply, dependability, stability"),
-    ("SICHERHEIT_UND_UNFAELLE", "Safety, accidents, risk, security incidents"),
-    ("KOSTEN", "Costs, prices, economic burden, profits"),
-    ("KLIMASCHUTZ", "Climate protection, emissions, decarbonization"),
-    ("AUTONOMIE_ABHAENGIGKEIT", "Autonomy, dependency, imports, sovereignty"),
-    ("TECHNOLOGISCHE_INNOVATION", "Technological progress, innovation, modernization"),
-    ("WISSENSCHAFTLICHKEIT", "Science, evidence, expertise, studies"),
-    ("ERNEUERBARE_ENERGIEN", "Renewables, energy transition, alternatives"),
-    ("OEFFENTLICHE_MEINUNG", "Public opinion, social acceptance, protests"),
-    ("ABFALL_ATOMMUELL", "Nuclear waste, storage, disposal"),
-    ("GESUNDHEITLICHE_AUSWIRKUNGEN", "Health consequences and exposure"),
-    ("FOSSILE_BRENNSTOFFE", "Coal, gas, oil, fossil alternatives"),
-    ("NACHHALTIGKEIT", "Sustainability and long-term viability"),
-    ("UMWELTSCHUTZ", "Environmental protection beyond climate"),
-    ("LOBBYISMUS", "Lobbying, interest groups, influence"),
-    ("WAFFEN", "Weapons, military or proliferation arguments"),
-]
+def fetch(url: str, retries: int = 3, timeout: int = 60) -> bytes:
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = Request(url, headers={"User-Agent": "orm-argument-mining"})
+            with urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except (HTTPError, URLError, TimeoutError) as err:  # noqa: PERF203
+            last_err = err
+            wait = 2 ** attempt
+            print(f"  attempt {attempt}/{retries} failed ({err}); "
+                  f"retrying in {wait}s ...")
+            time.sleep(wait)
+    raise RuntimeError(f"Could not download {url}: {last_err}")
 
 
-def download(url: str, destination: Path) -> dict[str, str]:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists() and destination.stat().st_size > 0:
-        return {"status": "exists", "path": str(destination)}
-
-    try:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            with destination.open("wb") as handle:
-                handle.write(response.read())
-    except (urllib.error.URLError, TimeoutError) as exc:
-        return {"status": "failed", "error": str(exc), "path": str(destination)}
-
-    return {"status": "downloaded", "path": str(destination)}
-
-
-def write_value_schema(path: Path) -> None:
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["label", "description"])
-        writer.writerows(VALUE_CATEGORIES)
-
-
-def write_stance_schema(path: Path) -> None:
-    rows = [
-        ("pro", "The text supports nuclear energy or an extension of nuclear power use."),
-        ("con", "The text opposes nuclear energy or argues for restriction/phase-out."),
-        ("nostance", "The text does not express a clear stance on the issue."),
-    ]
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["label", "description"])
-        writer.writerows(rows)
-
-
-def write_codebook_seed(path: Path) -> None:
-    path.write_text(
-        """# ABAM Annotation Codebook Seed
-
-Issue: Nuclear energy in Germany
-
-Stance labels:
-- pro: support for nuclear energy, lifetime extension, or nuclear as a useful option.
-- con: opposition to nuclear energy, phase-out support, or emphasis on harm/risk.
-- nostance: no clear argumentative stance toward the issue.
-
-Aspect spans:
-Mark the shortest text span that expresses a value reference. Multiple spans may
-be marked in one text. Prefer explicit phrases over broad sentence-level spans.
-
-Use `data/support/value_categories.csv` as the initial value inventory and refine
-the definitions with examples from the target data during annotation pre-tests.
-""",
-        encoding="utf-8",
-    )
+def download_zip(urls: list[str], dest_dir: Path, name: str,
+                 force: bool) -> bool:
+    marker = dest_dir / ".complete"
+    if marker.exists() and not force:
+        print(f"[skip] {name} already present at {dest_dir}")
+        return True
+    for url in urls:
+        print(f"[get ] {name} from {url}")
+        try:
+            payload = fetch(url)
+        except RuntimeError as err:
+            print(f"  {err}")
+            continue
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+            zf.extractall(dest_dir)
+        marker.write_text("ok\n")
+        print(f"[done] {name} -> {dest_dir}")
+        return True
+    print(f"[FAIL] {name}: no mirror reachable. Download manually and "
+          f"extract into {dest_dir}")
+    return False
 
 
 def main() -> int:
-    SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
-    manifest = {"downloads": [], "manual_resources": MANUAL_RESOURCES}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--force", action="store_true",
+                        help="re-download even if files exist")
+    args = parser.parse_args()
 
-    for item in DOWNLOADS:
-        destination = SUPPORT_DIR / item["filename"]
-        result = download(item["url"], destination)
-        manifest["downloads"].append({**item, **result})
-        print(f"{item['name']}: {result['status']} -> {result.get('path', '')}")
-        if "error" in result:
-            print(f"  {result['error']}", file=sys.stderr)
-
-    write_value_schema(SUPPORT_DIR / "value_categories.csv")
-    write_stance_schema(SUPPORT_DIR / "stance_label_schema.csv")
-    write_codebook_seed(SUPPORT_DIR / "annotation_codebook_seed.md")
-
-    (SUPPORT_DIR / "support_manifest.json").write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    print(f"Support metadata written to {SUPPORT_DIR}")
-    return 0
+    ok = True
+    ok &= download_zip(XSTANCE_URLS, SUPPORT / "xstance", "X-Stance",
+                       args.force)
+    ok &= download_zip(AAC_ZIP_URLS, SUPPORT / "aac",
+                       "Argument Aspect Corpus (AAC)", args.force)
+    print(UKP_SAM_NOTE)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

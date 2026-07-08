@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite the article below."
+title: "orm-argument-mining: Aspect-Based Argument Mining for Organizational Research"
+authors:
+  - family-names: Fedtke
+    given-names: Cornelia
+    orcid: "https://orcid.org/0000-0002-4869-2814"
+  - family-names: Wiedemann
+    given-names: Gregor
+    orcid: "https://orcid.org/0000-0002-4239-295X"
+  - family-names: Besio
+    given-names: Cristina
+    orcid: "https://orcid.org/0000-0002-5993-4305"
+license: MIT
+repository-code: "https://github.com/Leibniz-HBI/orm-argument-mining"
+preferred-citation:
+  type: article
+  title: "Argument Mining for Organizational Research: A Computer-Aided Analysis of Organizational Talk"
+  authors:
+    - family-names: Fedtke
+      given-names: Cornelia
+    - family-names: Wiedemann
+      given-names: Gregor
+    - family-names: Besio
+      given-names: Cristina
+  journal: "Organizational Research Methods"
+  year: 2026
+  doi: "10.1177/10944281261453948"
